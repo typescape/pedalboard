@@ -62,6 +62,10 @@ inline int process(juce::AudioBuffer<float> &ioBuffer,
     if (!plugin)
       continue;
 
+    int pluginInputChannels = ioBuffer.getNumChannels();
+    int pluginOutputChannels =
+        plugin->getOutputChannelCount(pluginInputChannels);
+
     int pluginSamplesReceived = 0;
 
     unsigned int blockSize = spec.maximumBlockSize;
@@ -142,6 +146,19 @@ inline int process(juce::AudioBuffer<float> &ioBuffer,
         }
       }
     }
+
+    // If this plugin produces fewer output channels than it accepted as
+    // input (e.g., a sidechain plugin going from 4-in to 2-out), drop the
+    // trailing channels before the next plugin sees the buffer. The first
+    // pluginOutputChannels of the buffer hold the actual output; the rest
+    // contain stale sidechain data.
+    if (pluginOutputChannels != pluginInputChannels &&
+        pluginOutputChannels > 0) {
+      ioBuffer.setSize(pluginOutputChannels, ioBuffer.getNumSamples(),
+                       /* keepExistingContent= */ true,
+                       /* clearExtraSpace= */ false,
+                       /* avoidReallocating= */ false);
+    }
   }
 
   // Trim the output buffer down to size; this operation should be
@@ -166,7 +183,19 @@ processFloat32(const py::array_t<float, py::array::c_style> inputArray,
 
   ChannelLayout inputChannelLayout;
   if (!plugins.empty()) {
-    inputChannelLayout = plugins[0]->parseAndCacheChannelLayout(inputArray);
+    // If the first plugin in the chain has been configured with an explicit
+    // input channel count override (e.g., to enable a sidechain bus on a
+    // VST plugin), use it as the disambiguation hint. This lets users send
+    // an N-channel buffer into a plugin whose main output is M < N.
+    std::optional<int> overrideHint;
+    for (auto &plugin : plugins) {
+      if (plugin) {
+        overrideHint = plugin->getInputChannelCountOverride();
+        break;
+      }
+    }
+    inputChannelLayout =
+        plugins[0]->parseAndCacheChannelLayout(inputArray, overrideHint);
   } else {
     inputChannelLayout = detectChannelLayout(inputArray);
   }
@@ -259,10 +288,19 @@ processFloat32(const py::array_t<float, py::array::c_style> inputArray,
     spec.maximumBlockSize = static_cast<juce::uint32>(bufferSize);
     spec.numChannels = static_cast<juce::uint32>(ioBuffer.getNumChannels());
 
+    // Prepare each plugin with the channel count it will actually see at
+    // its position in the chain. Plugins that emit fewer output channels
+    // than they accept (e.g., sidechain plugins) shrink the buffer mid-
+    // chain, so a plugin downstream of one needs to be prepared for the
+    // reduced channel count.
+    int currentChannelCount = ioBuffer.getNumChannels();
     for (auto plugin : plugins) {
       if (!plugin)
         continue;
-      plugin->prepare(spec);
+      juce::dsp::ProcessSpec pluginSpec = spec;
+      pluginSpec.numChannels = static_cast<juce::uint32>(currentChannelCount);
+      plugin->prepare(pluginSpec);
+      currentChannelCount = plugin->getOutputChannelCount(currentChannelCount);
     }
 
     // Actually run the process method of all plugins.

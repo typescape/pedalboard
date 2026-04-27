@@ -20,6 +20,7 @@
 #include "BufferUtils.h"
 #include "JuceHeader.h"
 #include <mutex>
+#include <optional>
 
 static constexpr int DEFAULT_BUFFER_SIZE = 8192;
 
@@ -86,6 +87,25 @@ public:
    * Returns true iff this plugin accepts audio input (i.e.: is an effect).
    */
   virtual bool acceptsAudioInput() { return true; }
+
+  /**
+   * Given an input channel count, return the channel count this plugin will
+   * emit. By default, plugins are symmetric (output channels == input channels).
+   * Plugins that support asymmetric I/O (e.g., 4-channel input with stereo
+   * sidechain producing 2-channel output) should override this.
+   */
+  virtual int getOutputChannelCount(int inputChannelCount) {
+    return inputChannelCount;
+  }
+
+  /**
+   * If the user has explicitly requested a particular input channel count for
+   * this plugin (e.g., to enable sidechain inputs), return it. Used by the
+   * channel-layout autodetection when interpreting square-ish input arrays.
+   */
+  virtual std::optional<int> getInputChannelCountOverride() {
+    return std::nullopt;
+  }
 
   // A mutex to gate access to this plugin, as its internals may not be
   // thread-safe. Note: use std::lock or std::scoped_lock when locking multiple
