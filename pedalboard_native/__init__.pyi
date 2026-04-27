@@ -1479,6 +1479,22 @@ class AudioUnitPlugin(ExternalPlugin):
         """
 
     @property
+    def num_input_channels(self) -> typing.Optional[int]:
+        """
+        The number of input channels this plugin should accept, including any sidechain input channels. When set to a value greater than the plugin's natural output channel count, the additional channels are routed to the plugin's sidechain input bus(es). For example, setting this to 4 on a stereo plugin with a stereo sidechain input lets you pass a 4-channel buffer (channels 1-2 = main, 3-4 = sidechain) and receive a 2-channel output. Set to ``None`` (the default) for the standard symmetric behavior where the plugin's input and output channel counts match.
+        """
+
+    @num_input_channels.setter
+    def num_input_channels(self, arg1: typing.Optional[int]) -> None:
+        pass
+
+    @property
+    def max_supported_input_channels(self) -> int:
+        """
+        The maximum number of total input channels (across the main input bus and any sidechain input buses) that this plugin can accept. This is the largest value ``num_input_channels`` may be set to.
+        """
+
+    @property
     def version(self) -> str:
         """
         The version string for this plugin, as reported by the plugin itself.
@@ -2190,6 +2206,22 @@ class VST3Plugin(ExternalPlugin):
         *Introduced in v0.9.12.*
 
 
+        """
+
+    @property
+    def num_input_channels(self) -> typing.Optional[int]:
+        """
+        The number of input channels this plugin should accept, including any sidechain input channels. When set to a value greater than the plugin's natural output channel count, the additional channels are routed to the plugin's sidechain input bus(es). For example, setting this to 4 on a stereo plugin with a stereo sidechain input lets you pass a 4-channel buffer (channels 1-2 = main, 3-4 = sidechain) and receive a 2-channel output. Set to ``None`` (the default) for the standard symmetric behavior where the plugin's input and output channel counts match.
+        """
+
+    @num_input_channels.setter
+    def num_input_channels(self, arg1: typing.Optional[int]) -> None:
+        pass
+
+    @property
+    def max_supported_input_channels(self) -> int:
+        """
+        The maximum number of total input channels (across the main input bus and any sidechain input buses) that this plugin can accept. This is the largest value ``num_input_channels`` may be set to.
         """
 
     @property

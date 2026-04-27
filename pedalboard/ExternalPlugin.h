@@ -764,6 +764,11 @@ public:
         throw exception;
       }
 
+      // Record the plugin's natural main output bus channel count. This is
+      // used as the output channel count when the user has requested an
+      // asymmetric input layout via num_input_channels.
+      defaultMainOutputChannels = mainOutputBus->getNumberOfChannels();
+
       if (reloadType == ExternalPluginReloadType::Unknown) {
         reloadType = detectReloadType();
         if (reloadType == ExternalPluginReloadType::PersistsAudioOnReset) {
@@ -814,59 +819,116 @@ public:
     attemptToWarmUp();
   }
 
-  void setNumChannels(int numChannels) {
+  /**
+   * Configure this plugin's main input and output buses (and optionally
+   * sidechain input buses) for the requested channel layout. When
+   * numInputChannels > numOutputChannels, the extra input channels are routed
+   * to non-main input buses (typically sidechains).
+   *
+   * Throws std::invalid_argument if the plugin does not support the requested
+   * layout.
+   */
+  void setChannelLayout(int numInputChannels, int numOutputChannels) {
     if (!pluginInstance)
       return;
 
-    if (numChannels == 0)
+    if (numOutputChannels == 0)
       return;
 
     auto mainInputBus = pluginInstance->getBus(true, 0);
     auto mainOutputBus = pluginInstance->getBus(false, 0);
 
-    // Try to disable all non-main input buses if possible:
-    for (int i = 1; i < pluginInstance->getBusCount(true); i++) {
-      auto *bus = pluginInstance->getBus(true, i);
-      if (bus->isNumberOfChannelsSupported(0))
-        bus->enable(false);
-    }
+    if (!mainOutputBus)
+      return;
 
-    // ...and all non-main output buses too:
+    // For instrument plugins (no main input bus), there's nothing to route
+    // input audio to.
+    int mainInputChannelCount =
+        mainInputBus ? std::min(numInputChannels, numOutputChannels) : 0;
+    int sidechainChannelsRemaining =
+        std::max(0, numInputChannels - mainInputChannelCount);
+
+    // Disable all non-main output buses if possible:
     for (int i = 1; i < pluginInstance->getBusCount(false); i++) {
       auto *bus = pluginInstance->getBus(false, i);
       if (bus->isNumberOfChannelsSupported(0))
         bus->enable(false);
     }
 
-    if ((!mainInputBus || mainInputBus->getNumberOfChannels() == numChannels) &&
-        mainOutputBus->getNumberOfChannels() == numChannels) {
-      return;
-    }
-
-    // Cache these values in case the plugin fails to update:
+    // Cache previous values in case we have to roll back.
     auto previousInputChannelCount =
         mainInputBus ? mainInputBus->getNumberOfChannels() : 0;
     auto previousOutputChannelCount = mainOutputBus->getNumberOfChannels();
+    std::vector<std::pair<bool, int>> previousSidechainConfig;
+    for (int i = 1; i < pluginInstance->getBusCount(true); i++) {
+      auto *bus = pluginInstance->getBus(true, i);
+      previousSidechainConfig.emplace_back(bus->isEnabled(),
+                                           bus->getNumberOfChannels());
+    }
 
-    // Try to change the input and output bus channel counts...
+    // Walk through non-main input buses and either enable them with the
+    // appropriate channel count to absorb the remaining input channels, or
+    // disable them.
+    for (int i = 1; i < pluginInstance->getBusCount(true); i++) {
+      auto *bus = pluginInstance->getBus(true, i);
+      if (sidechainChannelsRemaining > 0) {
+        // Probe the largest channel count this bus supports up to the
+        // remaining budget.
+        int allocated = 0;
+        for (int candidate = sidechainChannelsRemaining; candidate >= 1;
+             candidate--) {
+          if (bus->isNumberOfChannelsSupported(candidate)) {
+            bus->enable(true);
+            bus->setNumberOfChannels(candidate);
+            if (bus->getNumberOfChannels() == candidate) {
+              allocated = candidate;
+              break;
+            }
+          }
+        }
+        if (allocated == 0) {
+          if (bus->isNumberOfChannelsSupported(0))
+            bus->enable(false);
+        } else {
+          sidechainChannelsRemaining -= allocated;
+        }
+      } else {
+        if (bus->isNumberOfChannelsSupported(0))
+          bus->enable(false);
+      }
+    }
+
+    bool sidechainAllocationFailed = sidechainChannelsRemaining > 0;
+
+    // Try to change the main input and output bus channel counts.
     if (mainInputBus)
-      mainInputBus->setNumberOfChannels(numChannels);
-    mainOutputBus->setNumberOfChannels(numChannels);
+      mainInputBus->setNumberOfChannels(mainInputChannelCount);
+    mainOutputBus->setNumberOfChannels(numOutputChannels);
 
-    // If, post-reload, we still can't use the right number of channels, let's
-    // conclude the plugin doesn't allow this channel count.
-    if ((!mainInputBus || mainInputBus->getNumberOfChannels() != numChannels) ||
-        mainOutputBus->getNumberOfChannels() != numChannels) {
+    bool mainBusesOk =
+        (!mainInputBus ||
+         mainInputBus->getNumberOfChannels() == mainInputChannelCount) &&
+        mainOutputBus->getNumberOfChannels() == numOutputChannels;
 
-      // Reset the bus configuration to what it was before, so we don't
-      // leave one of the buses smaller than the other:
+    if (!mainBusesOk || sidechainAllocationFailed) {
+      // Roll back: restore main buses and sidechains to their previous state.
       if (mainInputBus)
         mainInputBus->setNumberOfChannels(previousInputChannelCount);
       mainOutputBus->setNumberOfChannels(previousOutputChannelCount);
+      for (int i = 1; i < pluginInstance->getBusCount(true); i++) {
+        auto *bus = pluginInstance->getBus(true, i);
+        bool wasEnabled = previousSidechainConfig[i - 1].first;
+        int prevChannels = previousSidechainConfig[i - 1].second;
+        if (bus->isNumberOfChannelsSupported(prevChannels)) {
+          bus->enable(wasEnabled);
+          bus->setNumberOfChannels(prevChannels);
+        }
+      }
 
       throw std::invalid_argument(
           "Plugin '" + pluginInstance->getName().toStdString() +
-          "' does not support " + std::to_string(numChannels) +
+          "' does not support " + std::to_string(numInputChannels) +
+          "-channel input with " + std::to_string(numOutputChannels) +
           "-channel output. (Main bus currently expects " +
           std::to_string(mainInputBus ? mainInputBus->getNumberOfChannels()
                                       : 0) +
@@ -876,12 +938,56 @@ public:
     }
   }
 
+  /**
+   * Backwards-compatible symmetric channel setter. Configures the plugin's
+   * main input and output buses to the same channel count. For instrument
+   * plugins (with no main input bus), only the output bus is configured.
+   */
+  void setNumChannels(int numChannels) {
+    if (numChannels == 0)
+      return;
+    if (!pluginInstance) {
+      return;
+    }
+    auto mainInputBus = pluginInstance->getBus(true, 0);
+    // For instrument plugins, there's no main input bus; pass 0 so the
+    // sidechain allocation path doesn't try to route input audio anywhere.
+    int requestedInput = mainInputBus ? numChannels : 0;
+    setChannelLayout(requestedInput, numChannels);
+  }
+
+  /**
+   * Returns the maximum number of input channels this plugin can accept,
+   * including sidechain input buses. This is the largest value the user can
+   * pass for num_input_channels.
+   */
+  int getMaxSupportedInputChannels() const {
+    if (!pluginInstance)
+      return 0;
+    int total = 0;
+    for (int i = 0; i < pluginInstance->getBusCount(true); i++) {
+      auto *bus = pluginInstance->getBus(true, i);
+      // Probe likely supported channel counts and pick the largest one each
+      // bus can handle. We don't have a cheap way to query "max channels"
+      // directly, so probe up to a reasonable cap.
+      for (int candidate = 32; candidate >= 1; candidate--) {
+        if (bus->isNumberOfChannelsSupported(candidate)) {
+          total += candidate;
+          break;
+        }
+      }
+    }
+    return total;
+  }
+
   const juce::String getName() const {
     return pluginInstance ? pluginInstance->getName() : "<unknown>";
   }
 
+  /**
+   * Returns the main input bus channel count.
+   */
   const int getNumChannels() const {
-    // Input and output channel counts should match.
     if (!pluginInstance) {
       return 0;
     }
@@ -892,6 +998,78 @@ public:
     }
 
     return mainInputBus->getNumberOfChannels();
+  }
+
+  /**
+   * Returns the total input channel count this plugin currently expects,
+   * including any enabled sidechain buses.
+   */
+  int getTotalInputChannels() const {
+    if (!pluginInstance)
+      return 0;
+    return pluginInstance->getTotalNumInputChannels();
+  }
+
+  std::optional<int> getNumInputChannelsOverride() const {
+    return numInputChannelsOverride;
+  }
+
+  std::optional<int> getInputChannelCountOverride() override {
+    return numInputChannelsOverride;
+  }
+
+  /**
+   * Set or clear the user-requested input channel count. When set to a value
+   * greater than the main output bus channel count, the extra channels are
+   * routed to sidechain input buses on the next prepare() call.
+   */
+  void setNumInputChannelsOverride(std::optional<int> value) {
+    if (value && *value <= 0) {
+      throw std::invalid_argument(
+          "num_input_channels must be a positive integer or None.");
+    }
+    if (value && pluginInstance) {
+      int maxSupported = getMaxSupportedInputChannels();
+      if (*value > maxSupported) {
+        throw std::invalid_argument(
+            "Plugin '" + pluginInstance->getName().toStdString() +
+            "' supports at most " + std::to_string(maxSupported) +
+            " total input channels (across all input buses), but " +
+            std::to_string(*value) + " were requested.");
+      }
+    }
+    numInputChannelsOverride = value;
+    // Force prepare() to reconfigure on the next process call.
+    lastSpec.numChannels = 0;
+  }
+
+  /**
+   * Given an input channel count, return what this plugin will emit. For
+   * symmetric plugins, returns the input channel count unchanged. For
+   * asymmetric plugins (where num_input_channels has been set greater than
+   * the main output bus channel count), returns the main output bus channel
+   * count.
+   */
+  int getOutputChannelCount(int inputChannelCount) override {
+    if (!pluginInstance)
+      return inputChannelCount;
+
+    int naturalOut = defaultMainOutputChannels;
+    if (naturalOut <= 0) {
+      auto mainOutputBus = pluginInstance->getBus(false, 0);
+      naturalOut = mainOutputBus ? mainOutputBus->getNumberOfChannels()
+                                 : inputChannelCount;
+    }
+
+    // If the user has asked for asymmetric I/O via num_input_channels and the
+    // input exceeds the plugin's natural output count, the plugin emits the
+    // natural output channel count.
+    if (numInputChannelsOverride &&
+        *numInputChannelsOverride == inputChannelCount &&
+        inputChannelCount > naturalOut && naturalOut > 0) {
+      return naturalOut;
+    }
+    return inputChannelCount;
   }
 
   /**
@@ -1134,7 +1312,19 @@ public:
       // called:
       if (lastSpec.numChannels != spec.numChannels) {
         pluginInstance->releaseResources();
-        setNumChannels(spec.numChannels);
+
+        auto mainInputBus = pluginInstance->getBus(true, 0);
+        int requestedInput =
+            mainInputBus ? static_cast<int>(spec.numChannels) : 0;
+        int requestedOutput = static_cast<int>(spec.numChannels);
+        if (numInputChannelsOverride &&
+            *numInputChannelsOverride == static_cast<int>(spec.numChannels) &&
+            defaultMainOutputChannels > 0 &&
+            static_cast<int>(spec.numChannels) > defaultMainOutputChannels) {
+          requestedInput = static_cast<int>(spec.numChannels);
+          requestedOutput = defaultMainOutputChannels;
+        }
+        setChannelLayout(requestedInput, requestedOutput);
       }
 
       pluginInstance->setNonRealtime(true);
@@ -1150,7 +1340,7 @@ public:
     if (pluginInstance) {
       juce::MidiBuffer emptyMidiBuffer;
 
-      if (pluginInstance->getMainBusNumInputChannels() == 0 &&
+      if (pluginInstance->getTotalNumInputChannels() == 0 &&
           context.getInputBlock().getNumChannels() > 0) {
         throw std::invalid_argument(
             "Plugin '" + pluginInstance->getName().toStdString() +
@@ -1162,46 +1352,43 @@ public:
           context.getInputBlock();
       juce::dsp::AudioBlock<float> &outputBlock = context.getOutputBlock();
 
-      if ((size_t)pluginInstance->getMainBusNumInputChannels() !=
-          inputBlock.getNumChannels()) {
+      const size_t totalInChannels =
+          (size_t)pluginInstance->getTotalNumInputChannels();
+      const size_t totalOutChannels =
+          (size_t)pluginInstance->getTotalNumOutputChannels();
+
+      if (totalInChannels != inputBlock.getNumChannels()) {
         throw std::invalid_argument(
             "Plugin '" + pluginInstance->getName().toStdString() +
-            "' was instantiated with " +
-            std::to_string(pluginInstance->getMainBusNumInputChannels()) +
-            "-channel input, but provided audio data contained " +
+            "' was configured for " + std::to_string(totalInChannels) +
+            "-channel input (across " +
+            std::to_string(pluginInstance->getBusCount(true)) +
+            " input bus(es)), but provided audio data contained " +
             std::to_string(inputBlock.getNumChannels()) + " channel" +
             (inputBlock.getNumChannels() == 1 ? "" : "s") + ".");
       }
 
-      if ((size_t)pluginInstance->getMainBusNumOutputChannels() <
-          inputBlock.getNumChannels()) {
-        throw std::invalid_argument(
-            "Plugin '" + pluginInstance->getName().toStdString() +
-            "' produces " +
-            std::to_string(pluginInstance->getMainBusNumOutputChannels()) +
-            "-channel output, but provided audio data contained " +
-            std::to_string(inputBlock.getNumChannels()) + " channel" +
-            (inputBlock.getNumChannels() == 1 ? " " : "s") +
-            ". (The number of channels returned must match the "
-            "number of channels passed in.)");
-      }
+      // The buffer passed to processBlock must hold both input and output
+      // channels for all enabled buses. JUCE lays them out per-bus as
+      // max(numInputChannels, numOutputChannels), summed across buses; for
+      // typical configurations, this equals max(totalIn, totalOut).
+      const size_t bufferChannels =
+          std::max(totalInChannels, totalOutChannels);
 
-      std::vector<float *> channelPointers(
-          pluginInstance->getTotalNumOutputChannels());
-
-      for (size_t i = 0; i < outputBlock.getNumChannels(); i++) {
-        channelPointers[i] = outputBlock.getChannelPointer(i);
-      }
-
-      // Depending on the bus layout, we may have to pass extra buffers to the
-      // plugin that we don't use. Use vector here to ensure the memory is
-      // freed via RAII.
+      std::vector<float *> channelPointers(bufferChannels);
       std::vector<std::vector<float>> dummyChannels;
-      for (size_t i = outputBlock.getNumChannels(); i < channelPointers.size();
-           i++) {
-        std::vector<float> dummyChannel(outputBlock.getNumSamples());
-        channelPointers[i] = dummyChannel.data();
-        dummyChannels.push_back(std::move(dummyChannel));
+
+      // The first outputBlock.getNumChannels() slots point into the in-place
+      // pedalboard buffer; any remaining slots get scratch buffers so that
+      // JUCE has somewhere to read or write extra bus channels.
+      for (size_t i = 0; i < bufferChannels; i++) {
+        if (i < outputBlock.getNumChannels()) {
+          channelPointers[i] = outputBlock.getChannelPointer(i);
+        } else {
+          std::vector<float> dummyChannel(outputBlock.getNumSamples());
+          channelPointers[i] = dummyChannel.data();
+          dummyChannels.push_back(std::move(dummyChannel));
+        }
       }
 
       // Create an audio buffer that doesn't actually allocate anything, but
@@ -1419,6 +1606,8 @@ private:
 
   long samplesProvided = 0;
   float initializationTimeout = DEFAULT_INITIALIZATION_TIMEOUT_SECONDS;
+  std::optional<int> numInputChannelsOverride;
+  int defaultMainOutputChannels = 0;
 };
 
 inline void init_external_plugins(py::module &m) {
@@ -1797,6 +1986,32 @@ example: a Windows VST3 plugin bundle will not load on Linux or macOS.)
           "informational purposes. Note that not all plugins correctly report "
           "the latency that they introduce, so this value may be inaccurate "
           "(especially if the plugin reports 0).\n\n*Introduced in v0.9.12.*")
+      .def_property(
+          "num_input_channels",
+          [](ExternalPlugin<juce::PatchedVST3PluginFormat> &plugin) {
+            return plugin.getNumInputChannelsOverride();
+          },
+          [](ExternalPlugin<juce::PatchedVST3PluginFormat> &plugin,
+             std::optional<int> value) {
+            plugin.setNumInputChannelsOverride(value);
+          },
+          "The number of input channels this plugin should accept, including "
+          "any sidechain input channels. When set to a value greater than the "
+          "plugin's natural output channel count, the additional channels are "
+          "routed to the plugin's sidechain input bus(es). For example, "
+          "setting this to 4 on a stereo plugin with a stereo sidechain input "
+          "lets you pass a 4-channel buffer (channels 1-2 = main, 3-4 = "
+          "sidechain) and receive a 2-channel output. Set to ``None`` (the "
+          "default) for the standard symmetric behavior where the plugin's "
+          "input and output channel counts match.")
+      .def_property_readonly(
+          "max_supported_input_channels",
+          [](ExternalPlugin<juce::PatchedVST3PluginFormat> &plugin) {
+            return plugin.getMaxSupportedInputChannels();
+          },
+          "The maximum number of total input channels (across the main input "
+          "bus and any sidechain input buses) that this plugin can accept. "
+          "This is the largest value ``num_input_channels`` may be set to.")
       .def_property_readonly(
           "_parameters",
           &ExternalPlugin<juce::PatchedVST3PluginFormat>::getParameters,
@@ -2023,6 +2238,32 @@ see :class:`pedalboard.VST3Plugin`.)
           "informational purposes. Note that not all plugins correctly report "
           "the latency that they introduce, so this value may be inaccurate "
           "(especially if the plugin reports 0).\n\n*Introduced in v0.9.12.*")
+      .def_property(
+          "num_input_channels",
+          [](ExternalPlugin<juce::AudioUnitPluginFormat> &plugin) {
+            return plugin.getNumInputChannelsOverride();
+          },
+          [](ExternalPlugin<juce::AudioUnitPluginFormat> &plugin,
+             std::optional<int> value) {
+            plugin.setNumInputChannelsOverride(value);
+          },
+          "The number of input channels this plugin should accept, including "
+          "any sidechain input channels. When set to a value greater than the "
+          "plugin's natural output channel count, the additional channels are "
+          "routed to the plugin's sidechain input bus(es). For example, "
+          "setting this to 4 on a stereo plugin with a stereo sidechain input "
+          "lets you pass a 4-channel buffer (channels 1-2 = main, 3-4 = "
+          "sidechain) and receive a 2-channel output. Set to ``None`` (the "
+          "default) for the standard symmetric behavior where the plugin's "
+          "input and output channel counts match.")
+      .def_property_readonly(
+          "max_supported_input_channels",
+          [](ExternalPlugin<juce::AudioUnitPluginFormat> &plugin) {
+            return plugin.getMaxSupportedInputChannels();
+          },
+          "The maximum number of total input channels (across the main input "
+          "bus and any sidechain input buses) that this plugin can accept. "
+          "This is the largest value ``num_input_channels`` may be set to.")
       .def_property_readonly(
           "_parameters",
           &ExternalPlugin<juce::AudioUnitPluginFormat>::getParameters,
