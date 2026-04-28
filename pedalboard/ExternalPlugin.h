@@ -869,32 +869,32 @@ public:
     // Walk through non-main input buses and either enable them with the
     // appropriate channel count to absorb the remaining input channels, or
     // disable them.
+    //
+    // Note: we don't gate on isNumberOfChannelsSupported() here. Some VST3
+    // plugins (e.g. FabFilter Pro-MB) report sidechain bus capability lazily,
+    // returning false from isNumberOfChannelsSupported() until the bus has
+    // been enabled and a channel count actually applied. We probe by trying
+    // the layout and checking the post-call result instead.
     for (int i = 1; i < pluginInstance->getBusCount(true); i++) {
       auto *bus = pluginInstance->getBus(true, i);
       if (sidechainChannelsRemaining > 0) {
-        // Probe the largest channel count this bus supports up to the
-        // remaining budget.
+        bus->enable(true);
         int allocated = 0;
         for (int candidate = sidechainChannelsRemaining; candidate >= 1;
              candidate--) {
-          if (bus->isNumberOfChannelsSupported(candidate)) {
-            bus->enable(true);
-            bus->setNumberOfChannels(candidate);
-            if (bus->getNumberOfChannels() == candidate) {
-              allocated = candidate;
-              break;
-            }
+          bus->setNumberOfChannels(candidate);
+          if (bus->getNumberOfChannels() == candidate) {
+            allocated = candidate;
+            break;
           }
         }
         if (allocated == 0) {
-          if (bus->isNumberOfChannelsSupported(0))
-            bus->enable(false);
+          bus->enable(false);
         } else {
           sidechainChannelsRemaining -= allocated;
         }
       } else {
-        if (bus->isNumberOfChannelsSupported(0))
-          bus->enable(false);
+        bus->enable(false);
       }
     }
 
@@ -919,10 +919,8 @@ public:
         auto *bus = pluginInstance->getBus(true, i);
         bool wasEnabled = previousSidechainConfig[i - 1].first;
         int prevChannels = previousSidechainConfig[i - 1].second;
-        if (bus->isNumberOfChannelsSupported(prevChannels)) {
-          bus->enable(wasEnabled);
-          bus->setNumberOfChannels(prevChannels);
-        }
+        bus->enable(wasEnabled);
+        bus->setNumberOfChannels(prevChannels);
       }
 
       throw std::invalid_argument(
@@ -961,22 +959,44 @@ public:
    * including sidechain input buses. This is the largest value the user can
    * pass for num_input_channels.
    */
-  int getMaxSupportedInputChannels() const {
+  int getMaxSupportedInputChannels() {
     if (!pluginInstance)
       return 0;
-    int total = 0;
-    for (int i = 0; i < pluginInstance->getBusCount(true); i++) {
+
+    // Some VST3 plugins (e.g. FabFilter Pro-MB) don't report sidechain bus
+    // capability via isNumberOfChannelsSupported() until the bus has been
+    // enabled and a channel count actually applied. Probe by mutating each
+    // bus and observing the post-call channel count, then restore prior
+    // state.
+    const int busCount = pluginInstance->getBusCount(true);
+    std::vector<std::pair<bool, int>> savedState;
+    savedState.reserve(busCount);
+    for (int i = 0; i < busCount; i++) {
       auto *bus = pluginInstance->getBus(true, i);
-      // Probe likely supported channel counts and pick the largest one each
-      // bus can handle. We don't have a cheap way to query "max channels"
-      // directly, so probe up to a reasonable cap.
+      savedState.emplace_back(bus->isEnabled(), bus->getNumberOfChannels());
+    }
+
+    int total = 0;
+    for (int i = 0; i < busCount; i++) {
+      auto *bus = pluginInstance->getBus(true, i);
+      bus->enable(true);
+      int maxForBus = 0;
       for (int candidate = 32; candidate >= 1; candidate--) {
-        if (bus->isNumberOfChannelsSupported(candidate)) {
-          total += candidate;
+        bus->setNumberOfChannels(candidate);
+        if (bus->getNumberOfChannels() == candidate) {
+          maxForBus = candidate;
           break;
         }
       }
+      total += maxForBus;
     }
+
+    for (int i = 0; i < busCount; i++) {
+      auto *bus = pluginInstance->getBus(true, i);
+      bus->enable(savedState[i].first);
+      bus->setNumberOfChannels(savedState[i].second);
+    }
+
     return total;
   }
 
@@ -1029,14 +1049,11 @@ public:
           "num_input_channels must be a positive integer or None.");
     }
     if (value && pluginInstance) {
-      int maxSupported = getMaxSupportedInputChannels();
-      if (*value > maxSupported) {
-        throw std::invalid_argument(
-            "Plugin '" + pluginInstance->getName().toStdString() +
-            "' supports at most " + std::to_string(maxSupported) +
-            " total input channels (across all input buses), but " +
-            std::to_string(*value) + " were requested.");
-      }
+      // Validate eagerly via a real layout change. setChannelLayout throws
+      // a descriptive error and rolls back on failure; on success the plugin
+      // is left configured for the new layout, which prepare() will redo on
+      // the next process call (lastSpec.numChannels = 0 below).
+      setChannelLayout(*value, defaultMainOutputChannels);
     }
     numInputChannelsOverride = value;
     // Force prepare() to reconfigure on the next process call.
